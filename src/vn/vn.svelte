@@ -1,16 +1,18 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import * as browser from "webextension-polyfill";
-  import { timeToDateString } from "../calculations";
+  import { timeNowSeconds, timeToDateString } from "../calculations";
   import type { VNStorage } from "./vn_storage";
-  import { exportLines, exportStats } from "../data_wrangling/data_export";
-  import { importLines, importStats } from "../data_wrangling/data_import";
+  import { InstanceStorage } from "../storage/instance_storage";
   import StatBar from "../components/interface/stat_bar.svelte";
   import MenuBar from "../components/interface/menu_bar.svelte";
   import MenuOption from "../components/interface/menu_option.svelte";
   import LineHolder from "../components/interface/line_holder.svelte";
+  import ContextMenu from "../components/interface/context_menu.svelte";
+  import WsPlug from "../components/interface/ws_plug.svelte";
+  import { applyTheme } from "../themes/apply_theme";
 
-  import { parse } from "papaparse";
-  import type { DataEntry } from "../data_wrangling/data_extraction";
+  applyTheme();
 
   interface Props {
     vn_storage: VNStorage;
@@ -20,14 +22,66 @@
   let title = $state("Game");
   let lines: string[][] = $state([]);
   let menu = $state(false);
+  let lunaConnected = $state(false);
+  let tadokuConnected = $state(false);
+  let showTexthookerWs = $state(true);
+  let showTadokuWs = $state(true);
+  let barHidden = $state(false);
+  let restoreClickTimeout: any = null;
+  let restoreClickCount = 0;
+
+  onMount(async () => {
+    const raw = await browser.storage.local.get([
+      "show_texthooker_ws",
+      "show_tadoku_ws",
+      "show_websocket_icons",
+    ]);
+    showTexthookerWs =
+      raw.show_texthooker_ws !== undefined
+        ? !!raw.show_texthooker_ws
+        : (raw.show_websocket_icons !== undefined ? !!raw.show_websocket_icons : true);
+    showTadokuWs =
+      raw.show_tadoku_ws !== undefined
+        ? !!raw.show_tadoku_ws
+        : (raw.show_websocket_icons !== undefined ? !!raw.show_websocket_icons : true);
+
+    const storageListener = (
+      changes: Record<string, browser.Storage.StorageChange>,
+    ) => {
+      if (changes.show_texthooker_ws !== undefined) {
+        showTexthookerWs = !!changes.show_texthooker_ws.newValue;
+      }
+      if (changes.show_tadoku_ws !== undefined) {
+        showTadokuWs = !!changes.show_tadoku_ws.newValue;
+      }
+      if (changes.show_websocket_icons !== undefined) {
+        if (changes.show_texthooker_ws === undefined) {
+          showTexthookerWs = !!changes.show_websocket_icons.newValue;
+        }
+        if (changes.show_tadoku_ws === undefined) {
+          showTadokuWs = !!changes.show_websocket_icons.newValue;
+        }
+      }
+    };
+    browser.storage.onChanged.addListener(storageListener);
+    return () => {
+      browser.storage.onChanged.removeListener(storageListener);
+    };
+  });
+
+  document.addEventListener("ws_status", (event: CustomEvent) => {
+    if (event.detail.luna !== undefined) lunaConnected = event.detail.luna;
+    if (event.detail.tadoku !== undefined) tadokuConnected = event.detail.tadoku;
+  });
 
   // Events for media being added/replaced
   document.addEventListener("media_changed", (event: CustomEvent) => {
     // Show name and title
     title = event.detail["name"];
 
-    // Show lines
-    lines = event.detail["lines"].sort(
+    // getLines() returns undefined for a game with no captured lines yet
+    // (last_line_added === 0). Guard with ?? [] so .sort() never throws.
+    lines = (event.detail["lines"] ?? []).sort(
       (
         first: [string, number, string, number],
         second: [string, number, string, number],
@@ -55,59 +109,43 @@
     setTitle(title);
   });
 
-  const requestExportLines = async () => {
-    const confirmed = confirm(
-      "Are you sure you'd like to export lines?\nExporting large numbers of lines can take a long time, please wait and do not retry whilst the operation takes place...",
-    );
-
-    if (confirmed) {
-      await exportLines();
-    }
-  };
-
-  const requestImportStats = (event: Event) => {
-    const confirmed = confirm(
-      "Are you sure you'd like to import stats?\nThe imported stats will replace conflicting entries (i.e. on the same days for the same media)...\nIt is highly recommended to BACKUP (export) data regularly in case anything goes wrong (i.e. before importing)!",
-    );
-
-    if (!confirmed) return;
-
-    parse((event.target as HTMLInputElement).files![0], {
-      header: true,
-      dynamicTyping: true,
-      complete: async (result) => {
-        await importStats(result.data as DataEntry[]);
-        alert(
-          "Finished importing stats successfully!\nPlease refresh all exSTATic pages now...",
-        );
-      },
-    });
-  };
-
-  const requestImportLines = (event: Event) => {
-    const confirmed = confirm(
-      "Are you sure you'd like to import lines?\n Please ensure that ALL stats are up to date beforehand (import if necessary).\nThe imported lines will be inserted after the current ones in storage...\nIt is highly recommended to BACKUP (export) data regularly in case anything goes wrong (i.e. before importing)!",
-    );
-
-    if (!confirmed) return;
-
-    parse((event.target as HTMLInputElement).files![0], {
-      header: true,
-      dynamicTyping: true,
-      complete: async (result) => {
-        await importLines(result.data as { [key: string]: string | number }[]);
-        alert(
-          "Finished importing lines successfully!\nPlease refresh all exSTATic pages now...",
-        );
-      },
-    });
-  };
 
   const openStats = () => {
     browser.runtime.sendMessage({
       action: "open_tab",
       url: "https://kamwithk.github.io/exSTATic/stats.html",
     });
+  };
+
+  const handleHideBar = () => {
+    menu = false;
+    barHidden = true;
+  };
+
+  const handleDotsClick = () => {
+    if (barHidden) {
+      restoreClickCount++;
+      if (restoreClickCount === 1) {
+        clearTimeout(restoreClickTimeout);
+        restoreClickTimeout = setTimeout(() => {
+          restoreClickCount = 0;
+        }, 2000);
+      } else if (restoreClickCount >= 2) {
+        clearTimeout(restoreClickTimeout);
+        restoreClickCount = 0;
+        barHidden = false;
+      }
+    } else {
+      menu = !menu;
+    }
+  };
+
+  const handleDotsDblClick = () => {
+    if (barHidden) {
+      clearTimeout(restoreClickTimeout);
+      restoreClickCount = 0;
+      barHidden = false;
+    }
   };
 
   document.addEventListener("status_active", () => {
@@ -144,12 +182,91 @@
     const parents = checked_boxes.map((checkbox) => checkbox.parentElement);
     const details = parents.map((element_div) => [
       Number.parseInt(element_div?.dataset.lineId!),
-      element_div?.textContent,
+      element_div?.querySelector("p")?.textContent || element_div?.textContent || "",
       timeToDateString(Number.parseInt(element_div?.dataset.time!)),
+      Number.parseInt(element_div?.dataset.time!) || timeNowSeconds(),
     ]);
 
-    await vn_storage.deleteLines(details as [[number, string, string]]);
+    await vn_storage.deleteLines(details as any);
     parents.forEach((element_div) => element_div?.remove());
+  };
+
+  let showDeleteContextMenu = $state(false);
+  let deleteContextMenuX = $state(0);
+  let deleteContextMenuY = $state(0);
+  let hasLastDeletion = $state(false);
+  let lastDeletionCount = $state(0);
+  let lastDeletionGame = $state("");
+
+  const handleDeleteContextMenu = async (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const data = await browser.storage.local.get("last_deletion_backup");
+    const backup = data.last_deletion_backup;
+    hasLastDeletion = !!(backup && Array.isArray(backup.lines) && backup.lines.length > 0);
+    lastDeletionCount = backup?.lines?.length ?? 0;
+    lastDeletionGame = backup?.game_name ?? "Game";
+    deleteContextMenuX = e.clientX;
+    deleteContextMenuY = e.clientY;
+    showDeleteContextMenu = true;
+  };
+
+  const restoreLastDeletion = async () => {
+    showDeleteContextMenu = false;
+    const data = await browser.storage.local.get("last_deletion_backup");
+    const backup = data.last_deletion_backup;
+
+    if (!backup || !Array.isArray(backup.lines) || backup.lines.length === 0) {
+      alert("No deleted lines found to restore.");
+      return;
+    }
+
+    const confirmed = confirm(
+      `Restore ${backup.lines.length} deleted ${backup.lines.length === 1 ? 'line' : 'lines'} for "${backup.game_name || 'Game'}"?`,
+    );
+    if (!confirmed) return;
+
+    // 1. Put line records back into storage:
+    const lineEntries: Record<string, [string, number]> = {};
+    for (const item of backup.lines) {
+      lineEntries[JSON.stringify([backup.uuid, item.id])] = [item.line, item.time];
+    }
+    await browser.storage.local.set(lineEntries);
+
+    // 2. Restore stats to instance storage:
+    if (vn_storage && vn_storage.uuid === backup.uuid && vn_storage.instance_storage) {
+      await vn_storage.instance_storage.addStats(backup.date_stats);
+
+      const maxRestoredId = Math.max(...backup.lines.map((l: any) => l.id));
+      if (maxRestoredId > (vn_storage.instance_storage.details.last_line_added ?? -1)) {
+        await vn_storage.instance_storage.updateDetails({
+          last_line_added: maxRestoredId,
+        });
+      }
+
+      const updatedLines = await vn_storage.instance_storage.getLines();
+      if (updatedLines) {
+        lines = (updatedLines as [string, number, string, number][]).sort(
+          (a, b) => a[1] - b[1],
+        );
+      }
+    } else {
+      const targetInstance = await InstanceStorage.buildInstance(backup.uuid);
+      await targetInstance.addStats(backup.date_stats);
+      const maxRestoredId = Math.max(...backup.lines.map((l: any) => l.id));
+      if (maxRestoredId > (targetInstance.details.last_line_added ?? -1)) {
+        await targetInstance.updateDetails({
+          last_line_added: maxRestoredId,
+        });
+      }
+    }
+
+    // 3. Clear the backup
+    await browser.storage.local.remove("last_deletion_backup");
+    hasLastDeletion = false;
+    lastDeletionCount = 0;
+
+    alert(`Successfully restored ${backup.lines.length} ${backup.lines.length === 1 ? 'line' : 'lines'}!`);
   };
 </script>
 
@@ -163,14 +280,37 @@
     type="text"
     bind:value={title}
   />
-  <div class="relative">
-    <StatBar media_storage={vn_storage}>
-      <button
-        class="material-icons rounded-full hover:bg-hover"
-        onclick={() => (menu = !menu)}>more_vert</button
-      >
-    </StatBar>
-    <MenuBar show={menu} media_storage={vn_storage}>
+  <div class="flex items-center gap-3">
+    <div class="relative">
+      <StatBar media_storage={vn_storage} collapsed={barHidden}>
+        {#if showTexthookerWs || showTadokuWs}
+          <div
+            class="ws-icons-wrap flex items-center gap-3 whitespace-nowrap {barHidden ? 'collapsed' : ''}"
+          >
+            {#if showTexthookerWs}
+              <WsPlug
+                type="texthooker"
+                connected={lunaConnected}
+                title={lunaConnected ? "Texthooker: connected" : "Texthooker: disconnected"}
+              />
+            {/if}
+            {#if showTadokuWs}
+              <WsPlug
+                type="tadoku"
+                connected={tadokuConnected}
+                title={tadokuConnected ? "Tadoku: connected" : "Tadoku: disconnected"}
+              />
+            {/if}
+          </div>
+        {/if}
+        <button
+          class="material-icons rounded-full hover:bg-hover cursor-pointer"
+          onclick={handleDotsClick}
+          ondblclick={handleDotsDblClick}
+          title={barHidden ? "Click twice to show bar" : "Settings"}
+        >more_vert</button>
+      </StatBar>
+      <MenuBar show={menu} media_storage={vn_storage}>
       <MenuOption
         media_storage={vn_storage}
         id="font"
@@ -233,47 +373,48 @@
       >
         Settings
       </button>
-      <button id="export_stats" class="menu-button" onclick={exportStats}
-        >Export Stats</button
-      >
-      <button id="export_lines" class="menu-button" onclick={requestExportLines}
-        >Export Lines</button
-      >
-      <button
-        class="menu-button"
-        onclick={() => document.getElementById("import_stats")?.click()}
-      >
-        Import Stats
-        <input
-          id="import_stats"
-          class="hidden"
-          type="file"
-          onchange={requestImportStats}
-        />
-      </button>
-      <button
-        class="menu-button"
-        onclick={() => document.getElementById("import_lines")?.click()}
-      >
-        Import Lines
-        <input
-          id="import_lines"
-          class="hidden"
-          type="file"
-          onchange={requestImportLines}
-        />
-      </button>
       <button id="view_stats" class="menu-button" onclick={openStats}
         >View Stats</button
       >
+      <button id="hide_bar" class="menu-button" onclick={handleHideBar}
+        >Hide Bar</button
+      >
     </MenuBar>
+    </div>
   </div>
   <button
     id="delete-selection"
     class="material-icons delete-button"
-    onclick={deleteLines}>delete</button
-  >
+    onclick={deleteLines}
+    oncontextmenu={handleDeleteContextMenu}
+    title="Click to delete selected lines. Right-click to restore last deletion."
+  >delete</button>
 </div>
+
+<ContextMenu
+  bind:show={showDeleteContextMenu}
+  x={deleteContextMenuX}
+  y={deleteContextMenuY}
+  title="Line Recovery"
+>
+  {#if hasLastDeletion}
+    <button
+      type="button"
+      class="ctx-item"
+      onclick={restoreLastDeletion}
+    >
+      <span class="material-icons text-sm text-accent">history</span>
+      <span>Restore last deletion ({lastDeletionCount} {lastDeletionCount === 1 ? 'line' : 'lines'})</span>
+    </button>
+    <div class="px-3 py-1 text-[10px] text-muted">
+      From: {lastDeletionGame}
+    </div>
+  {:else}
+    <div class="px-3 py-2 text-xs text-muted">
+      No recent deletion to restore
+    </div>
+  {/if}
+</ContextMenu>
 
 <div
   class="px-12"
@@ -283,8 +424,7 @@
   <LineHolder
     bind:lines
     onclick={() => (menu = false)}
-    on:dblclick
-    {ondblclick}
+    ondblclick={null}
   />
 </div>
 
@@ -297,8 +437,10 @@
     border-style: none;
   }
 
+  html,
   body {
-    @apply bg-backdrop;
+    background-color: var(--exs-backdrop, #1e293b);
+    color-scheme: dark;
   }
 
   .jp-text {
@@ -328,7 +470,7 @@
   }
 
   .delete-button {
-    @apply inline-flex self-center rounded-full border-indigo-500 p-2 text-button-text hover:bg-hover hover:text-icon;
+    @apply inline-flex self-center rounded-full p-2 text-button-text hover:bg-hover hover:text-icon;
   }
 
   .line-select {
@@ -344,8 +486,33 @@
   }
 
   .menu-bar {
-    @apply flex h-full items-center gap-3 bg-button bg-opacity-70 p-3 hover:bg-opacity-80 hover:filter-none;
+    @apply flex h-full items-center gap-3 p-3 text-black hover:filter-none;
+    color: #000000;
+    background: color-mix(in srgb, var(--exs-accent) 70%, transparent);
     filter: blur(var(--default-menu-blur));
+  }
+  .menu-bar.collapsed {
+    gap: 0 !important;
+    padding: 2px !important;
+    filter: none !important;
+    border-radius: 9999px;
+  }
+
+  .ws-icons-wrap {
+    max-width: 200px;
+    opacity: 1;
+    min-width: 0;
+    transition: max-width 0.35s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s ease, margin 0.35s ease;
+  }
+  .ws-icons-wrap.collapsed {
+    overflow: hidden !important;
+    max-width: 0 !important;
+    width: 0 !important;
+    min-width: 0 !important;
+    opacity: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    pointer-events: none !important;
   }
 
   .menu-button {
@@ -359,4 +526,5 @@
   .menu-label {
     @apply bg-block p-4 text-icon;
   }
+
 </style>
