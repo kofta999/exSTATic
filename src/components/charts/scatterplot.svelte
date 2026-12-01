@@ -34,7 +34,9 @@
     tabs?: { label: string }[];
     activeTab?: number;
     ontabchange?: (index: number) => void;
+    selectedGroup?: string | null;
     onselect?: (group: string | null) => void;
+    onbubblecontextmenu?: (d: DataEntry, event: MouseEvent) => void;
   }
 
   let {
@@ -53,7 +55,9 @@
     tabs,
     activeTab = 0,
     ontabchange,
+    selectedGroup = $bindable(null),
     onselect,
+    onbubblecontextmenu,
   }: Props = $props();
 
   let radius = 75;
@@ -153,7 +157,6 @@
   let mouse_out: () => void = $state(() => {});
 
   // Interactive legend state
-  let selectedGroup = $state<string | null>(null);
   let hoveredGroup = $state<string | null>(null);
 
   function handleLegendSelect(grp: string | null) {
@@ -272,9 +275,15 @@
 <div class="sp-wrap">
   <!-- Controls (top right) -->
   <div class="sp-controls">
-    <button class="sp-btn" class:sp-btn-on={zoomEnabled} onclick={toggleZoom}
-      >🔍 ZOOM</button
-    >
+    <button class="sp-btn" class:sp-btn-on={zoomEnabled} onclick={toggleZoom}>
+      <svg class="h-3.5 w-3.5 inline-block shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"></circle>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        <line x1="11" y1="8" x2="11" y2="14"></line>
+        <line x1="8" y1="11" x2="14" y2="11"></line>
+      </svg>
+      ZOOM
+    </button>
     {#if isZoomed}
       <button class="sp-btn" onclick={resetZoom}>RESET</button>
     {/if}
@@ -353,6 +362,8 @@
           {hoveredGroup}
           groupAccessor={(d) => c_accessor(d)}
           onbubblehover={handleBubbleHover}
+          onbubbleselect={handleLegendSelect}
+          {onbubblecontextmenu}
           bind:mouse_move
           bind:mouse_out
         />
@@ -386,24 +397,25 @@
 
 <style>
   .sp-wrap {
-    background: #0f172a;
+    background: var(--exs-chart-bg, #0f172a);
+    border: 1px solid var(--exs-border, transparent);
     border-radius: 12px;
     padding: 18px 16px 10px;
     width: 100%;
     position: relative;
+    box-shadow: var(--exs-section-shadow, none);
   }
   .sp-title {
     text-align: center;
     font-size: 1.3rem;
     font-weight: 700;
-    color: #818cf8;
-    text-shadow: 0 0 12px rgba(129, 140, 248, 0.4);
+    color: var(--exs-title, #818cf8);
     margin: 0;
   }
   .sp-subtitle {
     text-align: center;
     font-size: 0.72rem;
-    color: #818cf8;
+    color: var(--exs-text-muted, #818cf8);
     margin: 2px 0 4px;
     letter-spacing: 0.02em;
     font-family: "Outfit", sans-serif;
@@ -417,11 +429,14 @@
     gap: 6px;
   }
   .sp-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: transparent;
     border: none;
     border-radius: 8px;
     padding: 5px 12px;
-    color: #818cf8;
+    color: var(--exs-accent, #818cf8);
     font-size: 0.8rem;
     font-family: inherit;
     font-weight: 400;
@@ -430,13 +445,12 @@
     letter-spacing: 0.01em;
   }
   .sp-btn:hover {
-    color: #fff;
+    color: var(--exs-text-strong, #fff);
   }
   :global(.sp-btn-on) {
-    background: #818cf8 !important;
-    color: #fff !important;
+    background: var(--exs-accent, #818cf8) !important;
+    color: var(--exs-accent-text, #ffffff) !important;
     font-weight: 500 !important;
-    box-shadow: 0 0 16px rgba(129, 140, 248, 0.4) !important;
   }
   .sp-figure {
     position: relative;
@@ -460,7 +474,7 @@
     border: none;
     border-radius: 8px;
     padding: 8px 20px;
-    color: #818cf8;
+    color: var(--exs-accent, #818cf8);
     font-size: 0.8rem;
     font-family: inherit;
     font-weight: 400;
@@ -469,12 +483,11 @@
     letter-spacing: 0.01em;
   }
   .sp-tab:hover {
-    color: #fff;
+    color: var(--exs-text-strong, #fff);
   }
   :global(.sp-tab-active) {
-    background: #818cf8 !important;
-    color: #fff !important;
+    background: var(--exs-accent, #818cf8) !important;
+    color: var(--exs-accent-text, #ffffff) !important;
     font-weight: 500 !important;
-    box-shadow: 0 0 16px rgba(129, 140, 248, 0.4) !important;
   }
 </style>

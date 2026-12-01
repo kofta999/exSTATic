@@ -10,7 +10,6 @@
   import { format } from "d3-format";
   import iwanthue from "iwanthue";
   import { scaleLinear, scaleBand, scaleLog } from "d3-scale";
-  import { interpolateRgb } from "d3-interpolate";
   import type { DataEntry } from "../../data_wrangling/data_extraction";
   import * as browser from "webextension-polyfill";
 
@@ -32,6 +31,12 @@
     mouse_out?: () => void;
     color_overrides?: Record<string, string>;
     oncolorchange?: (group: string, color: string) => void;
+    /** Fired on right-click of a bar with the game name and screen position. */
+    onbarcontextmenu?: (name: string, x: number, y: number) => void;
+    /** Number of currently hidden games — shows a reset button when > 0. */
+    hiddenCount?: number;
+    /** Called when the reset-visibility button is clicked. */
+    onresetvisibility?: () => void;
   }
 
   let {
@@ -51,6 +56,9 @@
     mouse_out = $bindable(() => {}),
     color_overrides = {},
     oncolorchange,
+    onbarcontextmenu,
+    hiddenCount = 0,
+    onresetvisibility,
   }: Props = $props();
 
   let matchScatterColors = $state(false);
@@ -113,11 +121,34 @@
         : "original order",
   );
 
+  let themeTick = $state(0);
+
+  $effect(() => {
+    const handler = () => {
+      themeTick++;
+    };
+    window.addEventListener("exs-theme-changed", handler);
+    return () => {
+      window.removeEventListener("exs-theme-changed", handler);
+    };
+  });
+
   let colorScale = $derived.by(() => {
+    void themeTick;
     const color_extent = extent(data, y_accessor);
-    return color_extent[0] !== undefined && color_extent[1] !== undefined
-      ? scaleLinear<string>().domain(color_extent).range(["#818cf8", "#4338ca"])
-      : undefined;
+    if (color_extent[0] === undefined || color_extent[1] === undefined) {
+      return undefined;
+    }
+    let lo = "#818cf8";
+    let hi = "#4338ca";
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      const style = getComputedStyle(document.documentElement);
+      const customLo = style.getPropertyValue("--exs-heatmap-lo").trim();
+      const customHi = style.getPropertyValue("--exs-heatmap-hi").trim();
+      if (customLo) lo = customLo;
+      if (customHi) hi = customHi;
+    }
+    return scaleLinear<string>().domain(color_extent).range([lo, hi]);
   });
 
   let groups = $derived(Array.from(new Set(data.map((d) => c_accessor(d)))));
@@ -227,6 +258,15 @@
 
   <!-- Controls (top left) -->
   <div class="bg-controls-left">
+    {#if hiddenCount > 0}
+      <button
+        class="bg-btn"
+        onclick={onresetvisibility}
+        title="Show all {hiddenCount} hidden game{hiddenCount !== 1 ? 's' : ''}"
+      >
+        ↺ <span class="bg-reset-badge">{hiddenCount}</span>
+      </button>
+    {/if}
     <button
       class="bg-btn"
       class:bg-btn-on={matchScatterColors}
@@ -279,7 +319,7 @@
           x2={safeWidth - marginRight}
           y1={y_scale(tick)}
           y2={y_scale(tick)}
-          stroke="#818cf8"
+          stroke="var(--exs-accent, #818cf8)"
           stroke-opacity="0.15"
           stroke-dasharray="4,4"
         />
@@ -338,6 +378,10 @@
               class="cursor-pointer"
               onmousemove={hitZoneMove}
               onmouseout={hitZoneOut}
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                onbarcontextmenu?.(x_accessor(d), e.clientX, e.clientY);
+              }}
               style="transition: opacity 0.2s ease;"
             />
 
@@ -373,17 +417,19 @@
 
 <style>
   .bg-wrap {
-    background: #0f172a;
+    background: var(--exs-chart-bg, #0f172a);
+    border: 1px solid var(--exs-border, transparent);
     border-radius: 12px;
     padding: 18px 16px 10px;
     width: 100%;
     position: relative;
+    box-shadow: var(--exs-section-shadow, none);
   }
   .bg-title {
     text-align: center;
     font-size: 1.3rem;
     font-weight: 700;
-    color: #818cf8;
+    color: var(--exs-title, #818cf8);
     margin: 0;
     background: transparent;
     padding: 0;
@@ -392,7 +438,7 @@
   .bg-subtitle {
     text-align: center;
     font-size: 0.72rem;
-    color: #818cf8;
+    color: var(--exs-text-muted, #818cf8);
     margin: 2px 0 4px;
     letter-spacing: 0.02em;
     font-family: "Outfit", sans-serif;
@@ -417,7 +463,7 @@
     border: none;
     border-radius: 8px;
     padding: 5px 12px;
-    color: #818cf8;
+    color: var(--exs-accent, #818cf8);
     font-size: 0.8rem;
     font-family: inherit;
     font-weight: 400;
@@ -426,12 +472,25 @@
     letter-spacing: 0.01em;
   }
   .bg-btn:hover {
-    color: #fff;
+    color: var(--exs-text-strong, #fff);
   }
   :global(.bg-btn-on) {
-    background: #818cf8 !important;
-    color: #fff !important;
+    background: var(--exs-accent, #818cf8) !important;
+    color: var(--exs-accent-text, #ffffff) !important;
     font-weight: 500 !important;
+  }
+  .bg-reset-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.1rem;
+    height: 1.1rem;
+    font-size: 0.6rem;
+    font-weight: 700;
+    border-radius: 9999px;
+    background: rgba(129, 140, 248, 0.25);
+    padding: 0 0.2rem;
+    line-height: 1;
   }
   .bg-figure {
     position: relative;
@@ -456,7 +515,7 @@
     border: none;
     border-radius: 8px;
     padding: 8px 20px;
-    color: #818cf8;
+    color: var(--exs-accent, #818cf8);
     font-size: 0.8rem;
     font-family: inherit;
     font-weight: 400;
@@ -465,11 +524,11 @@
     letter-spacing: 0.01em;
   }
   .bg-tab:hover {
-    color: #fff;
+    color: var(--exs-text-strong, #fff);
   }
   :global(.bg-tab-active) {
-    background: #818cf8 !important;
-    color: #fff !important;
+    background: var(--exs-accent, #818cf8) !important;
+    color: var(--exs-accent-text, #ffffff) !important;
     font-weight: 500 !important;
   }
 </style>

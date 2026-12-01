@@ -17,7 +17,9 @@
     tooltip_formatters: TooltipFormatters;
     color_overrides?: Record<string, string>;
     oncolorchange?: (group: string, color: string) => void;
+    selectedGroup?: string | null;
     onselect?: (group: string | null) => void;
+    onbubblecontextmenu?: (d: DataEntry, event: MouseEvent) => void;
   }
 
   let {
@@ -31,7 +33,9 @@
     tooltip_formatters,
     color_overrides = {},
     oncolorchange,
+    selectedGroup = null,
     onselect,
+    onbubblecontextmenu,
   }: Props = $props();
 
   const tabs = [{ label: "Immersion Gains" }, { label: "Immersion Quantity" }];
@@ -58,7 +62,9 @@
   y_label={activeYLabel}
   {color_overrides}
   {oncolorchange}
+  {selectedGroup}
   {onselect}
+  {onbubblecontextmenu}
   {tabs}
   {activeTab}
   ontabchange={(i) => (activeTab = i)}

@@ -1,5 +1,7 @@
 import * as browser from "webextension-polyfill";
 import type { InstanceDetails, Stat } from "../storage/instance_storage";
+import { InstanceStorage } from "../storage/instance_storage";
+import { charsInLine, lineSplitCount, timeToDateString } from "../calculations";
 
 export interface DataEntry {
   client?: string;
@@ -14,11 +16,109 @@ export interface DataEntry {
   [key: string]: unknown;
 }
 
+/** Safely removes one or more keys in batches of 200, preventing empty array errors and IPC payload limits. */
+export async function safeRemove(keys: string | string[] | undefined | null): Promise<void> {
+  if (!keys) return;
+  const list = Array.isArray(keys) ? keys : [keys];
+  const valid = list.filter((k): k is string => typeof k === "string" && k.trim().length > 0);
+  if (valid.length === 0) return;
+  const chunkSize = 200;
+  for (let i = 0; i < valid.length; i += chunkSize) {
+    await browser.storage.local.remove(valid.slice(i, i + chunkSize));
+  }
+}
+
+/** Safely writes key-value pairs in batches of 200 to prevent WebExtension IPC payload overflow. */
+export async function batchSet(items: Record<string, unknown>, chunkSize = 200): Promise<void> {
+  const entries = Object.entries(items);
+  if (entries.length === 0) return;
+  for (let i = 0; i < entries.length; i += chunkSize) {
+    const chunk = Object.fromEntries(entries.slice(i, i + chunkSize));
+    await browser.storage.local.set(chunk);
+  }
+}
+
+/** Safely reads keys in batches of 200 to prevent WebExtension IPC message limits. */
+export async function batchGet(keys: string[], chunkSize = 200): Promise<Record<string, any>> {
+  if (!keys || keys.length === 0) return {};
+  const results: Record<string, any> = {};
+  for (let i = 0; i < keys.length; i += chunkSize) {
+    const chunk = keys.slice(i, i + chunkSize);
+    const res = await browser.storage.local.get(chunk);
+    Object.assign(results, res);
+  }
+  return results;
+}
+
+/** Returns every tracked title UUID+name+type, even ones with no stats yet. */
+export async function getAllInstances(): Promise<
+  { uuid: string; name: string; type: string }[]
+> {
+  const immersionDates =
+    (await browser.storage.local.get('immersion_dates'))['immersion_dates'] ?? [];
+  const allUuids = new Set<string>();
+  for (const date of immersionDates) {
+    const entries: [string, string][] =
+      (await browser.storage.local.get(date))[date] ?? [];
+    for (const [, uuid] of entries) allUuids.add(uuid);
+  }
+  const mediaRaw = await browser.storage.local.get('media');
+  const media: Record<string, string> = mediaRaw['media'] ?? {};
+  for (const uuid of Object.values(media)) allUuids.add(uuid);
+  const results: { uuid: string; name: string; type: string; vndb_id?: string; tadoku_auto_log?: boolean }[] = [];
+  for (const uuid of allUuids) {
+    const raw = await browser.storage.local.get(uuid);
+    const details = raw[uuid];
+    if (!details) continue;
+    results.push({
+      uuid,
+      name: details.name ?? details.given_identifier ?? uuid,
+      type: details.type ?? 'vn',
+      vndb_id: details.vndb_id ?? '',
+      tadoku_auto_log: details.tadoku_auto_log !== false,
+    });
+  }
+  return results.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Create a brand-new manually-added title in storage.
+ * Returns the new instance so it can be edited immediately.
+ */
+export async function createManualTitle(
+  name: string,
+  type: string,
+): Promise<{ uuid: string; name: string; type: string; vndb_id?: string }> {
+  const uuid = crypto.randomUUID();
+  const details = {
+    name: name.trim(),
+    given_identifier: name.trim(),
+    type,
+    last_line_added: 0,
+    last_active_at: Date.now(),
+    manual: true,
+  };
+  await browser.storage.local.set({ [uuid]: details });
+  if (type === "vn") {
+    browser.runtime
+      .sendMessage({
+        action: "auto_detect_vndb",
+        uuid,
+        query: name.trim(),
+      })
+      .catch(() => {});
+  }
+  return { uuid, name: name.trim(), type };
+}
+
 export async function getDateData(date: string): Promise<DataEntry[]> {
-  const uuids = (await browser.storage.local.get(date))[date];
+  const dateRaw = await browser.storage.local.get(date);
+  const uuids = dateRaw[date];
+  if (!Array.isArray(uuids)) return [];
 
   const date_data = uuids.map(async ([client, uuid]: [string, string]) => {
-    const details = (await browser.storage.local.get(uuid))[uuid];
+    const detailsRaw = await browser.storage.local.get(uuid);
+    const details = detailsRaw[uuid] ?? {};
 
     const uuid_date_key = JSON.stringify([client, uuid, date]);
     let stats_entry =
@@ -26,38 +126,50 @@ export async function getDateData(date: string): Promise<DataEntry[]> {
 
     // Processed stats
     if (stats_entry.hasOwnProperty("time_read")) {
-      stats_entry["time_read"] = stats_entry["time_read"];
+      stats_entry["time_read"] = Math.max(0, Number(stats_entry["time_read"]) || 0);
 
       if (stats_entry.hasOwnProperty("chars_read")) {
+        stats_entry["chars_read"] = Math.max(0, Number(stats_entry["chars_read"]) || 0);
         stats_entry["read_speed"] =
-          stats_entry["chars_read"] / stats_entry["time_read"];
+          stats_entry["time_read"] > 0
+            ? stats_entry["chars_read"] / stats_entry["time_read"]
+            : 0;
       }
     }
 
     return {
       client: client,
       uuid: uuid,
-      name: details["name"],
-      given_identifier: details["given_identifier"],
-      type: details["type"],
+      name: details["name"] ?? details["given_identifier"] ?? uuid,
+      given_identifier: details["given_identifier"] ?? "Unknown",
+      type: details["type"] ?? "vn",
+      vndb_id: details["vndb_id"],
       date: date,
       ...stats_entry,
     };
   });
 
-  return Promise.all(date_data);
+  return (await Promise.all(date_data)).filter(
+    (entry): entry is DataEntry => entry !== null && entry !== undefined,
+  );
 }
 
 export async function getData(): Promise<DataEntry[]> {
   const dates = await browser.storage.local.get("immersion_dates");
 
-  if (!dates.hasOwnProperty("immersion_dates")) {
+  if (!dates.hasOwnProperty("immersion_dates") || !Array.isArray(dates["immersion_dates"])) {
     return [];
   }
 
-  const data = await Promise.all(dates["immersion_dates"].map(getDateData));
+  const validDates = dates["immersion_dates"].filter(
+    (d: unknown) => typeof d === "string" && d.trim().length > 0,
+  );
 
-  return data.flat();
+  const data = await Promise.all(validDates.map(getDateData));
+
+  return data.flat().filter(
+    (entry) => entry && typeof entry.date === "string" && entry.date.trim().length > 0,
+  );
 }
 
 export async function getInstanceData([uuid, details]: [
@@ -129,7 +241,7 @@ export async function softDeleteGame(uuid: string): Promise<void> {
 
     for (const entry of dateData) {
       if (Array.isArray(entry) && entry[1] === uuid) {
-        dateEntries[date] = entry;
+        dateEntries[date] = entry as [string, string];
 
         // Collect stat key
         const statKey = JSON.stringify([entry[0], uuid, date]);
@@ -168,7 +280,7 @@ export async function softDeleteGame(uuid: string): Promise<void> {
 
   // 6. Remove live data
   const keysToRemove = [uuid, ...lineKeys, ...Object.keys(statsData)];
-  await browser.storage.local.remove(keysToRemove);
+  await safeRemove(keysToRemove);
 
   // Remove from media map
   if (mediaKey && mediaEntries["media"]) {
@@ -186,7 +298,7 @@ export async function softDeleteGame(uuid: string): Promise<void> {
       if (filtered.length > 0) {
         await browser.storage.local.set({ [date]: filtered });
       } else {
-        await browser.storage.local.remove(date);
+        await safeRemove(date);
         // Also remove from immersion_dates
         const dates = (
           await browser.storage.local.get("immersion_dates")
@@ -291,5 +403,298 @@ export async function renameGame(
   if (!details) return;
   details.name = newName;
   await browser.storage.local.set({ [uuid]: details });
+  if (!details.type || details.type === "vn") {
+    browser.runtime
+      .sendMessage({
+        action: "auto_detect_vndb",
+        uuid,
+        query: newName.trim(),
+      })
+      .catch(() => {});
+  }
 }
 
+export async function setGameVndbId(
+  uuid: string,
+  vndbId: string,
+): Promise<void> {
+  const detailsRaw = await browser.storage.local.get(uuid);
+  const details = detailsRaw[uuid];
+  if (!details) return;
+  details.vndb_id = vndbId.trim();
+  await browser.storage.local.set({ [uuid]: details });
+}
+
+export async function setGameTadokuAutoLog(
+  uuid: string,
+  autoLog: boolean,
+): Promise<void> {
+  const detailsRaw = await browser.storage.local.get(uuid);
+  const details = detailsRaw[uuid];
+  if (!details) return;
+  details.tadoku_auto_log = autoLog;
+  await browser.storage.local.set({ [uuid]: details });
+}
+
+
+
+// ------- Manual Stat Entry / Edit -------
+
+export interface StatSnapshot {
+  date: string;
+  /** Full previous stat object so undo restores every field (chars, lines, time). */
+  prev: Record<string, number> | null;
+}
+
+/**
+ * Write (overwrite) stats for a single date for the given UUID.
+ * Returns a snapshot of the previous value so it can be undone.
+ */
+export async function upsertManualStat(
+  uuid: string,
+  date: string,
+  chars_read: number,
+  time_read: number,
+  lines_read?: number,
+): Promise<StatSnapshot> {
+  const clientData = await browser.storage.local.get("client");
+  const client: string = clientData["client"] ?? "";
+
+  const statKey = JSON.stringify([client, uuid, date]);
+  const prevRaw = await browser.storage.local.get(statKey);
+  const prevStat = prevRaw[statKey] ?? null;
+
+  // Snapshot captures the full previous object so undo restores every field.
+  const snapshot: StatSnapshot = {
+    date,
+    prev: prevStat ? { ...prevStat } : null,
+  };
+
+  // Spread over the existing stat so fields we don't explicitly set (e.g.
+  // lines_read when not repairing) are preserved rather than dropped.
+  const newStat: Record<string, number> = {
+    ...(prevStat ?? {}),
+    chars_read,
+    time_read,
+    ...(lines_read !== undefined ? { lines_read } : {}),
+  };
+  await browser.storage.local.set({ [statKey]: newStat });
+
+  // Ensure date is in immersion_dates
+  const datesRaw = await browser.storage.local.get("immersion_dates");
+  const dates: string[] = datesRaw["immersion_dates"] ?? [];
+  if (!dates.includes(date)) {
+    dates.push(date);
+    await browser.storage.local.set({ immersion_dates: dates });
+  }
+
+  // Ensure [client, uuid] is in the date entries array
+  const dateRaw = await browser.storage.local.get(date);
+  const entries: [string, string][] = dateRaw[date] ?? [];
+  const alreadyPresent = entries.some(([c, u]) => c === client && u === uuid);
+  if (!alreadyPresent) {
+    entries.push([client, uuid]);
+    await browser.storage.local.set({ [date]: entries });
+  }
+
+  return snapshot;
+}
+
+/**
+ * Scan every stored line for `uuid` that has a timestamp matching `date`,
+ * compute the ground-truth chars_read and lines_read, and return them along
+ * with the currently stored time_read so the caller can pre-fill edit fields.
+ * Does NOT write anything — the caller decides whether to apply.
+ *
+ * Lines stored in the old plain-string format (no timestamp) cannot be dated
+ * and are counted in `skippedLines`.
+ */
+export async function repairDateStats(
+  uuid: string,
+  date: string,
+): Promise<{ chars_read: number; lines_read: number; time_read: number; skippedLines: number }> {
+  const clientData = await browser.storage.local.get("client");
+  const client: string = clientData["client"] ?? "";
+
+  const instance = await InstanceStorage.buildInstance(uuid);
+  const allLines = await instance.getLines(); // no limit — fetch every stored line
+
+  let chars_read = 0;
+  let lines_read = 0;
+  let skippedLines = 0;
+  const lineTimestamps: number[] = [];
+
+  if (allLines) {
+    for (const [, , lineText, time] of allLines) {
+      if (time === undefined || isNaN(time as number)) {
+        skippedLines++;
+        continue;
+      }
+      const lineDate = timeToDateString(time as number);
+      if (lineDate !== date) continue;
+      chars_read += charsInLine(lineText as string);
+      lines_read += lineSplitCount(lineText as string);
+      lineTimestamps.push(Number(time));
+    }
+  }
+
+  // Read existing stat so we can hand back the current time_read.
+  const statKey = JSON.stringify([client, uuid, date]);
+  const existing = await browser.storage.local.get(statKey);
+  let time_read: number = Math.max(0, Number(existing[statKey]?.time_read) || 0);
+
+  // If time_read is 0 or negative and lines exist with timestamps, estimate time from timestamps
+  if (time_read <= 0 && lineTimestamps.length > 0) {
+    lineTimestamps.sort((a, b) => a - b);
+    let estimatedSecs = 0;
+    for (let i = 1; i < lineTimestamps.length; i++) {
+      const gapSec = (lineTimestamps[i] - lineTimestamps[i - 1]) / 1000;
+      if (gapSec > 0 && gapSec <= 120) {
+        estimatedSecs += gapSec;
+      } else {
+        estimatedSecs += 8;
+      }
+    }
+    estimatedSecs += 8; // base allowance for the first line
+    time_read = Math.round(estimatedSecs);
+  }
+
+  return {
+    chars_read: Math.max(0, chars_read),
+    lines_read: Math.max(0, lines_read),
+    time_read: Math.max(0, time_read),
+    skippedLines,
+  };
+}
+
+/**
+ * Scans all recorded immersion dates in storage. If any entry has negative numbers
+ * (chars_read < 0, time_read < 0, or lines_read < 0), it automatically recalculates
+ * ground-truth stats from stored lines and writes the non-negative repaired values to storage.
+ */
+export async function scanAndRepairAllNegativeStats(): Promise<{
+  repairedCount: number;
+  repairedDates: string[];
+}> {
+  const datesRaw = await browser.storage.local.get("immersion_dates");
+  const dates: string[] = Array.isArray(datesRaw["immersion_dates"])
+    ? datesRaw["immersion_dates"].filter(
+        (d: unknown) => typeof d === "string" && d.trim().length > 0,
+      )
+    : [];
+
+  if (dates.length === 0) return { repairedCount: 0, repairedDates: [] };
+
+  // 1. Batch fetch all date entries
+  const dateEntriesMap = await browser.storage.local.get(dates);
+
+  // 2. Collect all stat keys to query
+  const statKeyToMeta: Record<
+    string,
+    { client: string; uuid: string; date: string }
+  > = {};
+  for (const date of dates) {
+    const entries = dateEntriesMap[date];
+    if (Array.isArray(entries)) {
+      for (const [c, u] of entries) {
+        const k = JSON.stringify([c, u, date]);
+        statKeyToMeta[k] = { client: c, uuid: u, date };
+      }
+    }
+  }
+
+  const allStatKeys = Object.keys(statKeyToMeta);
+  if (allStatKeys.length === 0) return { repairedCount: 0, repairedDates: [] };
+
+  // 3. Batch fetch all stats in one storage read
+  const statsMap = await browser.storage.local.get(allStatKeys);
+
+  const toRepair: {
+    uuid: string;
+    date: string;
+    statKey: string;
+    currentStat: Record<string, number>;
+  }[] = [];
+
+  for (const [k, meta] of Object.entries(statKeyToMeta)) {
+    const stat = statsMap[k];
+    if (stat && typeof stat === "object") {
+      const chars = Number(stat.chars_read) || 0;
+      const time = Number(stat.time_read) || 0;
+      const lines = Number(stat.lines_read) || 0;
+      if (chars < 0 || time < 0 || lines < 0) {
+        toRepair.push({
+          uuid: meta.uuid,
+          date: meta.date,
+          statKey: k,
+          currentStat: stat,
+        });
+      }
+    }
+  }
+
+  if (toRepair.length === 0) return { repairedCount: 0, repairedDates: [] };
+
+  const repairedDates: string[] = [];
+  const writes: Record<string, Record<string, number>> = {};
+
+  for (const item of toRepair) {
+    const rep = await repairDateStats(item.uuid, item.date);
+    const fixedStat: Record<string, number> = {
+      ...item.currentStat,
+      chars_read: Math.max(0, rep.chars_read),
+      lines_read: Math.max(0, rep.lines_read),
+      time_read: Math.max(0, rep.time_read),
+    };
+    writes[item.statKey] = fixedStat;
+    repairedDates.push(item.date);
+    console.info(
+      `exSTATic: Auto-recalculated negative stats for ${item.uuid} on ${item.date}:`,
+      fixedStat,
+    );
+  }
+
+  await browser.storage.local.set(writes);
+
+  return { repairedCount: toRepair.length, repairedDates };
+}
+
+/**
+ * Restore a set of snapshots produced by upsertManualStat calls (one undo step).
+ * If prev is null the date entry is removed entirely.
+ */
+export async function restoreManualStats(
+  uuid: string,
+  snapshots: StatSnapshot[],
+): Promise<void> {
+  const clientData = await browser.storage.local.get("client");
+  const client: string = clientData["client"] ?? "";
+
+  for (const { date, prev } of snapshots) {
+    const statKey = JSON.stringify([client, uuid, date]);
+
+    if (prev !== null) {
+      // Restore previous stat value
+      await browser.storage.local.set({ [statKey]: prev });
+    } else {
+      // Date didn't exist before — remove the stat key
+      await safeRemove(statKey);
+
+      // Remove [client, uuid] from date entries array
+      const dateRaw = await browser.storage.local.get(date);
+      let entries: [string, string][] = dateRaw[date] ?? [];
+      entries = entries.filter(([c, u]) => !(c === client && u === uuid));
+
+      if (entries.length > 0) {
+        await browser.storage.local.set({ [date]: entries });
+      } else {
+        // Date is now empty — remove the date key and from immersion_dates
+        await safeRemove(date);
+        const datesRaw = await browser.storage.local.get("immersion_dates");
+        const dates: string[] = datesRaw["immersion_dates"] ?? [];
+        const filtered = dates.filter((d) => d !== date);
+        await browser.storage.local.set({ immersion_dates: filtered });
+      }
+    }
+  }
+}
